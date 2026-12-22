@@ -1,6 +1,6 @@
 # pub_figures
 
-Project-agnostic, single-file Python helpers for **publication-safe confusion matrices, ROC curve grids, and Precision–Recall curve grids**.
+Project-agnostic, single-file Python helpers for **publication-safe confusion matrices, ROC/PR curve grids, Regression + Bland–Altman pairs, and diverging Top-K feature importance bar charts**.
 
 Only depends on `numpy` and `matplotlib`.
 
@@ -71,7 +71,40 @@ plot_pr_curves(
 )
 ```
 
-### 3. With `scikit-learn`
+### 3. Regression + Bland–Altman Pair
+
+```python
+from pub_figures import plot_regression_bland_altman
+
+# Default: 1.5-col (5.25 in), R²-only legend, sample SD (ddof=1), labeled Bias & ±1.96 SD
+plot_regression_bland_altman(
+    y_true,
+    y_pred,
+    out_path="figs/ahi_reg_ba",
+    target_name="AHI",        # leave "" for generic "Predicted" / "True"
+    unit="events/h",          # leave "" for dimensionless ratios
+    # r2_ci=(0.78, 0.87),     # optional bootstrap 95% CI
+    # extra_metrics=("mae",), # optional extra entries ("mae", "rmse")
+    # panel_labels=("(a)", "(b)"),
+)
+```
+
+### 4. Diverging Top-K Feature Importances
+
+```python
+from pub_figures import plot_feature_importances
+
+plot_feature_importances(
+    feature_names,
+    coefficients,
+    out_path="figs/feat_imp",
+    top_k=20,                 # default 20 (None keeps all)
+    label_map=readable_names, # optional dict: raw_col -> display label
+    width_in=5.25,            # 1.5-col default (use 3.45 for 1.0-col)
+)
+```
+
+### 5. With `scikit-learn`
 
 ```python
 from sklearn.metrics import confusion_matrix, roc_curve, auc, precision_recall_curve, average_precision_score

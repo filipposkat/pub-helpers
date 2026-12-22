@@ -16,6 +16,7 @@ Quick usage
 from __future__ import annotations
 
 import argparse
+import textwrap
 from pathlib import Path
 from typing import Any, Literal, Mapping, Sequence
 
@@ -37,6 +38,8 @@ __all__ = [
     "plot_confusion_matrix",
     "plot_roc_curves",
     "plot_pr_curves",
+    "plot_regression_bland_altman",
+    "plot_feature_importances",
 ]
 
 # Standard journal column widths (inches)
@@ -718,6 +721,363 @@ def plot_pr_curves(
 
 
 # ---------------------------------------------------------------------------
+# Regression + Bland-Altman & Feature Importance plotters
+# ---------------------------------------------------------------------------
+def _ols_with_ci(x: np.ndarray, y: np.ndarray, x_grid: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Simple OLS regression line with approximate 95% confidence band for the mean."""
+    n = len(x)
+    x_mean = float(np.mean(x))
+    y_mean = float(np.mean(y))
+    sxx = float(np.sum((x - x_mean) ** 2))
+    if sxx <= 0.0:
+        flat = np.full_like(x_grid, y_mean, dtype=np.float64)
+        return flat, flat, flat
+    slope = float(np.sum((x - x_mean) * (y - y_mean)) / sxx)
+    intercept = y_mean - slope * x_mean
+    y_fit = intercept + slope * x_grid
+    resid = y - (intercept + slope * x)
+    s_err = float(np.sqrt(np.sum(resid ** 2) / max(n - 2, 1)))
+    t_crit = 1.96 if n > 120 else 2.0
+    se_mean = s_err * np.sqrt(1.0 / n + ((x_grid - x_mean) ** 2) / sxx)
+    return y_fit, y_fit - t_crit * se_mean, y_fit + t_crit * se_mean
+
+
+def _wrap_axis_label(text: str, panel_in: float, font_pt: float = 8.5) -> str:
+    """Wrap long axis labels cleanly to avoid spilling into adjacent subplots."""
+    # ~0.52 em average glyph width leaves comfortable side clearance
+    max_chars = max(int((panel_in * 72.0) / (font_pt * 0.52)), 16)
+    if len(text) <= max_chars:
+        return text
+    return textwrap.fill(text, width=max_chars, break_long_words=False, break_on_hyphens=False)
+
+
+def _adaptive_ba_decimals(scale: float) -> int:
+    """Pick clean decimal precision for Bland-Altman Bias & LoA labels."""
+    if scale < 0.1:
+        return 3
+    if scale < 5.0:
+        return 2
+    return 1
+
+
+def _fmt_signed(val: float, dec: int) -> str:
+    """Format signed value without producing '-0.00'."""
+    if abs(round(val, dec)) == 0.0:
+        return f"{0.0:.{dec}f}"
+    return f"{val:+.{dec}f}"
+
+
+def plot_regression_bland_altman(
+    y_true: Sequence[float],
+    y_pred: Sequence[float],
+    out_path: str | Path | None = None,
+    *,
+    target_name: str = "",
+    unit: str = "",
+    r2_ci: tuple[float, float] | None = None,
+    extra_metrics: Sequence[Literal["mae", "rmse"]] = (),
+    width_in: float = COL_WIDTH_1_5,
+    dpi: int = DEFAULT_DPI,
+    formats: Sequence[str] = ("png", "pdf"),
+    point_color: str = _CURVE_COLOR,
+    fit_color: str = "#1B4F72",
+    identity_color: str = _CHANCE_COLOR,
+    bias_color: str = "#333333",
+    loa_color: str = _PREV_COLOR,
+    point_size: float = 9.0,
+    point_alpha: float = 0.52,
+    show_identity: bool = True,
+    show_ols: bool = True,
+    show_ci_band: bool = True,
+    panel_labels: tuple[str, str] | None = None,
+    title: str | None = None,
+) -> list[Path] | mpl.figure.Figure:
+    """Plot side-by-side Regression (True vs. Predicted) and Bland–Altman agreement panels.
+
+    Uses ``ddof=1`` (sample SD) for Bland–Altman limits of agreement (Bias ± 1.96 SD),
+    defaults to ``R²``-only in the scatter legend (optional ``extra_metrics=("mae", "rmse")``),
+    and wraps long ``target_name`` axis labels automatically so panels never collide.
+    """
+    yt = np.asarray(y_true, dtype=np.float64).ravel()
+    yp = np.asarray(y_pred, dtype=np.float64).ravel()
+    if yt.size == 0 or yt.shape != yp.shape:
+        raise ValueError(f"Expected matching non-empty 1D arrays, got {yt.shape} and {yp.shape}.")
+
+    ss_res = float(np.sum((yt - yp) ** 2))
+    ss_tot = float(np.sum((yt - np.mean(yt)) ** 2))
+    r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else 0.0
+    mae = float(np.mean(np.abs(yt - yp)))
+    rmse = float(np.sqrt(np.mean((yt - yp) ** 2)))
+
+    mean_vals = 0.5 * (yt + yp)
+    diff_vals = yt - yp
+    bias = float(np.mean(diff_vals))
+    sd = float(np.std(diff_vals, ddof=1)) if diff_vals.size > 1 else 0.0
+    loa_hi = bias + 1.96 * sd
+    loa_lo = bias - 1.96 * sd
+    ba_dec = _adaptive_ba_decimals(max(abs(loa_hi), abs(loa_lo), abs(bias)))
+
+    # Initial label strings
+    unit_suffix = f" ({unit})" if unit else ""
+    tgt_part = f" {target_name}" if target_name else ""
+    raw_x1 = f"Predicted{tgt_part}{unit_suffix}"
+    raw_y1 = f"True{tgt_part}{unit_suffix}"
+    raw_x2 = f"Mean of True & Predicted{unit_suffix}"
+    raw_y2 = f"True − Predicted{unit_suffix}"
+
+    # Two-pass layout so wrapped 2-line axis labels never clip or collide
+    fs_axis = 8.5
+    fs_tick = 7.5
+    left_in = 0.56
+    mid_gap_in = 0.64
+    right_in = 0.16
+    top_in = 0.12
+    if title:
+        top_in = 0.30
+    elif panel_labels is not None:
+        top_in = 0.24
+    bottom_in = 0.44
+
+    est_panel = (width_in - left_in - mid_gap_in - right_in) / 2.0
+    x1_lbl = _wrap_axis_label(raw_x1, est_panel, fs_axis)
+    y1_lbl = _wrap_axis_label(raw_y1, est_panel, fs_axis)
+    x2_lbl = _wrap_axis_label(raw_x2, est_panel, fs_axis)
+    y2_lbl = _wrap_axis_label(raw_y2, est_panel, fs_axis)
+
+    if "\n" in y1_lbl:
+        left_in += 0.15
+    if "\n" in y2_lbl:
+        mid_gap_in += 0.15
+    if "\n" in x1_lbl or "\n" in x2_lbl:
+        bottom_in += 0.15
+
+    panel_in = (width_in - left_in - mid_gap_in - right_in) / 2.0
+    if panel_in <= 0.6:
+        raise ValueError(f"Insufficient panel width ({panel_in:.2f} in) for width_in={width_in}.")
+    fig_h_in = bottom_in + panel_in + top_in
+
+    with mpl.rc_context(PUB_RC_PARAMS):
+        fig = plt.figure(figsize=(width_in, fig_h_in), facecolor="white")
+        ax1 = fig.add_axes([left_in / width_in, bottom_in / fig_h_in, panel_in / width_in, panel_in / fig_h_in])
+        ax2 = fig.add_axes([
+            (left_in + panel_in + mid_gap_in) / width_in,
+            bottom_in / fig_h_in,
+            panel_in / width_in,
+            panel_in / fig_h_in,
+        ])
+
+        for ax in (ax1, ax2):
+            ax.set_facecolor("white")
+            ax.grid(True, which="major", color=_GRID_COLOR, linewidth=0.55, zorder=0)
+            ax.set_axisbelow(True)
+            for spine in ax.spines.values():
+                spine.set_visible(True)
+                spine.set_edgecolor(_SPINE_COLOR)
+                spine.set_linewidth(0.6)
+            ax.tick_params(axis="both", which="major", labelsize=fs_tick, length=2.5, width=0.5, pad=2.5, color=_SPINE_COLOR)
+
+        # --- Left panel: True vs Predicted ---
+        lo = min(float(yt.min()), float(yp.min()))
+        hi = max(float(yt.max()), float(yp.max()))
+        span = max(hi - lo, 1e-6)
+        lim = (lo - 0.05 * span, hi + 0.05 * span)
+
+        if show_identity:
+            ax1.plot(lim, lim, color=identity_color, linestyle="--", linewidth=0.85, zorder=1, label="Identity (y = x)")
+        ax1.scatter(yp, yt, s=point_size, color=point_color, alpha=point_alpha, edgecolors="none", zorder=2)
+
+        r2_txt = f"R² = {r2:.2f} [{r2_ci[0]:.2f}–{r2_ci[1]:.2f}]" if r2_ci else f"R² = {r2:.2f}"
+        if show_ols:
+            x_grid = np.linspace(float(yp.min()), float(yp.max()), 100)
+            y_fit, y_lo, y_hi = _ols_with_ci(yp, yt, x_grid)
+            if show_ci_band:
+                ax1.fill_between(x_grid, y_lo, y_hi, color=fit_color, alpha=0.14, linewidth=0, zorder=3)
+            ax1.plot(x_grid, y_fit, color=fit_color, linewidth=1.35, zorder=4, label=f"OLS ({r2_txt})")
+        else:
+            ax1.plot([], [], linestyle="none", label=r2_txt)
+
+        metric_dec = _adaptive_ba_decimals(span)
+        unit_sp = f" {unit}" if unit else ""
+        for metric_key in extra_metrics:
+            mk = metric_key.lower()
+            if mk == "mae":
+                ax1.plot([], [], linestyle="none", label=f"MAE = {mae:.{metric_dec}f}{unit_sp}")
+            elif mk == "rmse":
+                ax1.plot([], [], linestyle="none", label=f"RMSE = {rmse:.{metric_dec}f}{unit_sp}")
+            else:
+                raise ValueError(f"Unknown extra_metrics entry: {metric_key!r} (expected 'mae' or 'rmse').")
+
+        ax1.set_xlim(lim)
+        ax1.set_ylim(lim)
+        ax1.set_xlabel(x1_lbl, fontsize=fs_axis, labelpad=4, color="#1A1A1A")
+        ax1.set_ylabel(y1_lbl, fontsize=fs_axis, labelpad=4, color="#1A1A1A")
+        ax1.legend(
+            loc="upper left",
+            fontsize=6.5,
+            frameon=True,
+            facecolor="white",
+            framealpha=0.88,
+            edgecolor="none",
+            handlelength=1.3,
+            handletextpad=0.45,
+            borderpad=0.25,
+            labelspacing=0.22,
+        )
+
+        # --- Right panel: Bland–Altman ---
+        x_span = max(float(mean_vals.max() - mean_vals.min()), 1e-6)
+        ax2.set_xlim(float(mean_vals.min()) - 0.05 * x_span, float(mean_vals.max()) + 0.05 * x_span)
+
+        y_min = min(float(diff_vals.min()), loa_lo)
+        y_max = max(float(diff_vals.max()), loa_hi)
+        y_span = max(y_max - y_min, 1e-6)
+        ax2.set_ylim(y_min - 0.14 * y_span, y_max + 0.14 * y_span)
+
+        ax2.scatter(mean_vals, diff_vals, s=point_size, color=point_color, alpha=point_alpha, edgecolors="none", zorder=2)
+        ax2.axhline(bias, color=bias_color, linestyle="-", linewidth=1.0, zorder=3)
+        ax2.axhline(loa_hi, color=loa_color, linestyle="--", linewidth=0.9, zorder=3)
+        ax2.axhline(loa_lo, color=loa_color, linestyle="--", linewidth=0.9, zorder=3)
+
+        x_lim2 = ax2.get_xlim()
+        x_text = float(x_lim2[1]) - 0.025 * (x_lim2[1] - x_lim2[0])
+        lbl_kw = dict(
+            ha="right",
+            fontsize=6.4,
+            zorder=5,
+            bbox=dict(boxstyle="round,pad=0.14", facecolor="white", edgecolor="none", alpha=0.86),
+        )
+        ax2.text(x_text, loa_hi + 0.025 * y_span, f"+1.96 SD: {_fmt_signed(loa_hi, ba_dec)}", va="bottom", color=loa_color, **lbl_kw)
+        ax2.text(x_text, bias + 0.025 * y_span, f"Bias: {_fmt_signed(bias, ba_dec)}", va="bottom", color=bias_color, **lbl_kw)
+        ax2.text(x_text, loa_lo - 0.025 * y_span, f"−1.96 SD: {_fmt_signed(loa_lo, ba_dec)}", va="top", color=loa_color, **lbl_kw)
+
+        ax2.set_xlabel(x2_lbl, fontsize=fs_axis, labelpad=4, color="#1A1A1A")
+        ax2.set_ylabel(y2_lbl, fontsize=fs_axis, labelpad=4, color="#1A1A1A")
+
+        if panel_labels is not None:
+            ax1.text(0.0, 1.03, panel_labels[0], transform=ax1.transAxes, fontsize=8.5, fontweight="bold", va="bottom", ha="left", color="#111111")
+            ax2.text(0.0, 1.03, panel_labels[1], transform=ax2.transAxes, fontsize=8.5, fontweight="bold", va="bottom", ha="left", color="#111111")
+        if title:
+            fig.suptitle(title, fontsize=9.0, fontweight="normal", y=0.98, color="#111111")
+
+        if out_path is not None:
+            return _save_figure(fig, out_path, formats=formats, dpi=dpi)
+
+    return fig
+
+
+def plot_feature_importances(
+    names: Sequence[str],
+    values: Sequence[float],
+    out_path: str | Path | None = None,
+    *,
+    top_k: int | None = 20,
+    label_map: Mapping[str, str] | None = None,
+    width_in: float = COL_WIDTH_1_5,
+    dpi: int = DEFAULT_DPI,
+    formats: Sequence[str] = ("png", "pdf"),
+    xlabel: str = "Standardized Coefficient",
+    pos_color: str = _CURVE_COLOR,
+    neg_color: str = _PREV_COLOR,
+    show_legend: bool = True,
+    title: str | None = None,
+    left_margin_in: float | None = None,
+) -> list[Path] | mpl.figure.Figure:
+    """Plot diverging horizontal Top-K feature importance bars at exact ``width_in``."""
+    arr_n = np.asarray([label_map.get(n, n) if label_map else n for n in names], dtype=object)
+    arr_v = np.asarray(values, dtype=np.float64)
+    if arr_n.size == 0 or arr_n.shape != arr_v.shape:
+        raise ValueError(f"Expected matching non-empty 1D sequences, got {arr_n.shape} and {arr_v.shape}.")
+
+    order = np.argsort(np.abs(arr_v))[::-1]
+    if top_k is not None:
+        order = order[: int(top_k)]
+    sel_n = arr_n[order][::-1]
+    sel_v = arr_v[order][::-1]
+    colors = [pos_color if v >= 0 else neg_color for v in sel_v]
+
+    tick_pt = 7.5 if width_in >= 4.5 else 7.0
+    right_in = 0.16
+    top_in = 0.28 if title else 0.10
+    bottom_in = 0.42
+    bar_h_in = 0.155
+    plot_h_in = len(sel_n) * bar_h_in + 0.14
+
+    if left_margin_in is None:
+        max_len = max((len(str(s)) for s in sel_n), default=6)
+        est_left = 0.14 + (max_len * tick_pt * 0.56) / 72.0
+        eff_left = float(np.clip(est_left, 0.90, width_in * 0.48))
+    else:
+        eff_left = float(left_margin_in)
+
+    plot_w_in = width_in - eff_left - right_in
+    if plot_w_in <= 0.6:
+        raise ValueError(f"Margins leave insufficient plot width ({plot_w_in:.2f} in) for width_in={width_in}.")
+    fig_h_in = bottom_in + plot_h_in + top_in
+
+    with mpl.rc_context(PUB_RC_PARAMS):
+        fig = plt.figure(figsize=(width_in, fig_h_in), facecolor="white")
+        ax = fig.add_axes([
+            eff_left / width_in,
+            bottom_in / fig_h_in,
+            plot_w_in / width_in,
+            plot_h_in / fig_h_in,
+        ])
+        ax.set_facecolor("white")
+        ax.grid(True, axis="x", which="major", color=_GRID_COLOR, linewidth=0.55, zorder=0)
+        ax.set_axisbelow(True)
+
+        y_pos = np.arange(len(sel_n))
+        ax.barh(y_pos, sel_v, height=0.68, color=colors, edgecolor="none", zorder=2)
+        ax.axvline(0.0, color="#333333", linewidth=0.85, zorder=3)
+
+        ax.set_yticks(y_pos)
+        ax.set_yticklabels(sel_n, fontsize=tick_pt, color="#1A1A1A")
+        ax.set_ylim(-0.65, len(sel_n) - 0.35)
+        ax.set_xlabel(xlabel, fontsize=8.5, labelpad=4, color="#1A1A1A")
+        ax.tick_params(axis="x", which="major", labelsize=7.5, length=2.5, width=0.5, pad=2.5, color=_SPINE_COLOR)
+        ax.tick_params(axis="y", which="major", length=2.0, width=0.5, pad=3.0, color=_SPINE_COLOR)
+
+        v_min, v_max = float(sel_v.min()), float(sel_v.max())
+        span = max(v_max - v_min, 1e-6)
+        x_lo = min(v_min, 0.0) - (0.08 * span if v_min < 0 else 0.0)
+        x_hi = max(v_max, 0.0) + (0.08 * span if v_max > 0 else 0.0)
+        ax.set_xlim(x_lo, x_hi)
+
+        for spine in ax.spines.values():
+            spine.set_visible(True)
+            spine.set_edgecolor(_SPINE_COLOR)
+            spine.set_linewidth(0.6)
+
+        has_pos = bool(np.any(sel_v >= 0))
+        has_neg = bool(np.any(sel_v < 0))
+        if show_legend and has_pos and has_neg:
+            handles = [
+                mpatches.Patch(color=pos_color, label="Positive"),
+                mpatches.Patch(color=neg_color, label="Negative"),
+            ]
+            ax.legend(
+                handles=handles,
+                loc="lower right",
+                fontsize=7.0,
+                frameon=True,
+                facecolor="white",
+                framealpha=0.90,
+                edgecolor="none",
+                handlelength=1.1,
+                borderpad=0.28,
+                labelspacing=0.25,
+            )
+
+        if title:
+            ax.set_title(title, fontsize=9.0, fontweight="normal", pad=7, color="#111111")
+
+        if out_path is not None:
+            return _save_figure(fig, out_path, formats=formats, dpi=dpi)
+
+    return fig
+
+
+# ---------------------------------------------------------------------------
 # Synthetic demo CLI
 # ---------------------------------------------------------------------------
 def _run_demo(out_dir: Path) -> None:
@@ -770,7 +1130,49 @@ def _run_demo(out_dir: Path) -> None:
     }
     plot_pr_curves(pr_demo, out_dir / "demo_pr_5class")
 
-    print(f"Wrote 4 demo figures (PNG + PDF) to: {out_dir}")
+    # 5. Regression + Bland-Altman (1.5-col, R^2 only default)
+    rng = np.random.default_rng(42)
+    y_true = np.clip(rng.gamma(shape=1.6, scale=14.0, size=340), 0.5, 98.0)
+    y_pred = np.clip(y_true + rng.normal(0.0, 3.2 + 0.14 * y_true), -1.5, 100.0)
+    plot_regression_bland_altman(y_true, y_pred, out_dir / "demo_reg_ba_ahi", target_name="AHI", unit="events/h")
+
+    # 6. Regression + Bland-Altman with long target name + dimensionless ratio (auto-wrap & 2-dec LoA)
+    yt_r = np.clip(rng.beta(2.5, 2.0, size=300), 0.05, 0.98)
+    yp_r = np.clip(yt_r + rng.normal(0.0, 0.075, size=300), 0.0, 1.0)
+    plot_regression_bland_altman(
+        yt_r, yp_r, out_dir / "demo_reg_ba_long_ratio",
+        target_name="Obstructive–Central Apnea Ratio", unit="",
+    )
+
+    # 7. Diverging Top-20 Feature Importances (1.5-col)
+    feats = [
+        ("est_odi3", 8.62), ("pred_oa_rate", 5.98), ("pred_hyp_rate", 3.87),
+        ("norm_sd", 2.71), ("desat_med", 2.45), ("hyp_med", -2.38),
+        ("desat_q3", -2.26), ("norm_med", -2.24), ("oa_skew", -2.10),
+        ("desat_skew", 1.94), ("hyp_skew", 1.83), ("hyp_q1", 1.79),
+        ("hyp_cv", 1.71), ("pred_hyp_dur", -1.53), ("pred_ca_rate", 1.44),
+        ("desat_q1", 1.41), ("oa_med", -1.33), ("hyp_q3", -1.29),
+        ("desat_sd", -1.21), ("norm_q3", 1.20), ("race", 0.04),
+    ]
+    lmap = {
+        "est_odi3": "Est. ODI3 (events/h)", "pred_oa_rate": "Pred. OA Rate",
+        "pred_hyp_rate": "Pred. Hyp. Rate", "norm_sd": "Normal Prob. (SD)",
+        "desat_med": "Desat. Prob. (Med.)", "hyp_med": "Hyp. Prob. (Med.)",
+        "desat_q3": "Desat. Prob. (Q3)", "norm_med": "Normal Prob. (Med.)",
+        "oa_skew": "OA Prob. (Skew)", "desat_skew": "Desat. Prob. (Skew)",
+        "hyp_skew": "Hyp. Prob. (Skew)", "hyp_q1": "Hyp. Prob. (Q1)",
+        "hyp_cv": "Hyp. Prob. (CV)", "pred_hyp_dur": "Pred. Hyp. Dur. (Mean)",
+        "pred_ca_rate": "Pred. CA Rate", "desat_q1": "Desat. Prob. (Q1)",
+        "oa_med": "OA Prob. (Med.)", "hyp_q3": "Hyp. Prob. (Q3)",
+        "desat_sd": "Desat. Prob. (SD)", "norm_q3": "Normal Prob. (Q3)",
+    }
+    plot_feature_importances(
+        [n for n, _ in feats], [v for _, v in feats],
+        out_dir / "demo_feat_imp_top20",
+        label_map=lmap, top_k=20,
+    )
+
+    print(f"Wrote 7 demo figures (PNG + PDF) to: {out_dir}")
     print(f"Demo event CM clinical metrics: acc={stats['accuracy']:.3f}, macro_f1={stats['macro_f1']:.3f}")
 
 
