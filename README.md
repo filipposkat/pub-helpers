@@ -16,9 +16,19 @@ Only depends on `numpy` and `matplotlib`.
 | **Contrast & color** | Sequential `Blues` anchored to `[0, 1]` with WCAG 2.1 luminance-selected cell text (`#FFFFFF` / `#1A1A1A`) |
 | **Export** | `400 dpi` PNG + vector PDF (Type 42 CID TrueType) |
 
-## Quick Usage
+## Installation
 
-Drop `pub_figures.py` into any project (or add this folder to `PYTHONPATH`):
+```bash
+# Editable local install
+pip install -e .
+
+# Or directly from GitHub
+pip install git+https://github.com/filipposkat/pub-helpers.git
+```
+
+Or simply drop `pub_figures.py` into any project (only depends on `numpy` and `matplotlib`).
+
+## Quick Usage
 
 ### 1. Confusion Matrix (Standard & Event-Level)
 

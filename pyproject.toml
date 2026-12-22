@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pub-figures"
+version = "0.1.0"
+description = "Publication-safe matplotlib figure helpers for confusion matrices, ROC/PR curves, regression + Bland-Altman plots, and diverging feature importances."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.22",
+    "matplotlib>=3.6",
+]
+
+[project.scripts]
+pub-figures = "pub_figures:main"
+
+[tool.setuptools]
+py-modules = ["pub_figures"]
