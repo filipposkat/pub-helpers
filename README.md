@@ -98,9 +98,9 @@ plot_feature_importances(
     feature_names,
     coefficients,
     out_path="figs/feat_imp",
-    top_k=20,                 # default 20 (None keeps all)
+    top_k=15,                 # default 15 (None keeps all)
     label_map=readable_names, # optional dict: raw_col -> display label
-    width_in=5.25,            # 1.5-col default (use 3.45 for 1.0-col)
+    width_in=3.45,            # 1.0-col default (use 5.25 for 1.5-col Top-20)
 )
 ```
 
